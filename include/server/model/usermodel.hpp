@@ -12,7 +12,7 @@ class UserModel{
     //更新用户状态
     bool updateState(User user);
     
-    //
+    //重置在线状态
     void resetState();
 };
 
