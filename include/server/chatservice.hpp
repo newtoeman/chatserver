@@ -11,6 +11,7 @@
 #include "offlinemessagemodel.hpp"
 #include "friendmodel.hpp"
 #include "redis.hpp"
+#include "aiservice.hpp"
 
 using json = nlohmann::json;
 using namespace muduo;
@@ -66,6 +67,12 @@ class ChatService{
 
     //redis操作对象
     Redis _redis;
+
+    //AI服务对象
+    AIService _aiService;
+
+    //AI文本总结
+    void aiSummarize(const TcpConnectionPtr &conn, json &js, Timestamp time);
 
 };
 

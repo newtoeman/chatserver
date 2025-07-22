@@ -1,7 +1,12 @@
 #include "chatservice.hpp"
 #include "public.hpp"
+#define AI_SUMMARIZE_MSG 1001
+#define AI_SUMMARIZE_MSG_ACK 1002
 #include "group.hpp"
 #include <muduo/base/Logging.h>
+#include <fstream>
+#include "nlohmann/json.hpp"
+using json = nlohmann::json;
 #include <vector>
 
 using namespace std;
@@ -14,6 +19,17 @@ ChatService* ChatService::instance(){
 }
 //注册消息对应的回调函数
 ChatService::ChatService(){
+    // 加载AI服务配置
+    std::ifstream ifs("config.json");
+    json config;
+    ifs >> config;
+    std::string api_key = config["ai_service"]["api_key"];
+    std::string api_url = config["ai_service"]["api_url"];
+    _aiService.init(api_key, api_url);
+    _aiService.set_error_handler([](int code, const std::string& msg){
+        LOG_ERROR << "AI service error: " << code << ": " << msg;
+    });
+
     _msgHandlerMap.insert({LOGIN_MSG,std::bind(&ChatService::login,this,_1,_2,_3)});
     _msgHandlerMap.insert({LOGIN_OUT_MSG,std::bind(&ChatService::loginout,this,_1,_2,_3)});
     _msgHandlerMap.insert({REG_MSG,std::bind(&ChatService::reg,this,_1,_2,_3)});
@@ -22,6 +38,7 @@ ChatService::ChatService(){
     _msgHandlerMap.insert({CREATE_GROUP_MSG,std::bind(&ChatService::createGroup,this,_1,_2,_3)});
     _msgHandlerMap.insert({ADD_GROUP_MSG,std::bind(&ChatService::addGroup,this,_1,_2,_3)});
     _msgHandlerMap.insert({GROUP_CHAT_MSG,std::bind(&ChatService::groupChat,this,_1,_2,_3)});
+    _msgHandlerMap.insert({AI_SUMMARIZE_MSG,std::bind(&ChatService::aiSummarize,this,_1,_2,_3)});
 
     if(_redis.connect()){
         _redis.init_notify_handler(std::bind(&ChatService::HandleRedisSubscribeMessage,this,_1,_2));
@@ -31,7 +48,7 @@ ChatService::ChatService(){
 void ChatService::reset(){
     //把所有用户状态设置为offline
     _userModel.resetState();
-}
+}   
 
 //获得消息对应的处理器
 MsgHandler ChatService::getHandler(int msgid){
@@ -183,6 +200,47 @@ void ChatService::reg(const TcpConnectionPtr &conn,json &js,Timestamp time){
     }
 }
 
+//处理客户端异常退出
+void ChatService::aiSummarize(const TcpConnectionPtr &conn, json &js, Timestamp time){
+    int userid = js["id"].get<int>();
+    std::string text = js["content"].get<std::string>();
+    int max_length = js.value("max_length", 100);
+
+    // 异步调用AI总结服务
+    auto future = _aiService.summarize_text(text, max_length);
+
+    // 使用线程处理异步结果
+    std::thread([=]() mutable {
+        try {
+            std::string summary = future.get();
+            json response;
+            response["msgid"] = AI_SUMMARIZE_MSG_ACK;
+            response["errno"] = 0;
+            response["id"] = userid;
+            response["summary"] = summary;
+
+            // 获取用户连接并发送结果
+            lock_guard<mutex> lock(_connMutex);
+            auto it = _userConnMap.find(userid);
+            if(it != _userConnMap.end()){
+                it->second->send(response.dump());
+            }
+        } catch (const std::exception& e) {
+            LOG_ERROR << "AI summarize failed: " << e.what();
+            json response;
+            response["msgid"] = AI_SUMMARIZE_MSG_ACK;
+            response["errno"] = 1;
+            response["errmsg"] = "Summary failed: " + std::string(e.what());
+            response["id"] = userid;
+
+            lock_guard<mutex> lock(_connMutex);
+            auto it = _userConnMap.find(userid);
+            if(it != _userConnMap.end()){
+                it->second->send(response.dump());
+            }
+        }
+    }).detach();
+}
 
 void ChatService::clientCloseException(const TcpConnectionPtr &conn){
     User user;
@@ -212,7 +270,7 @@ void ChatService::clientCloseException(const TcpConnectionPtr &conn){
 void ChatService::oneChat(const TcpConnectionPtr &conn,json &js,Timestamp time){
     int toid = js["to"].get<int>();
     bool userState = false;//if online?
-    {
+    {//同一台机器上注册，直接发送
         lock_guard<mutex> lock(_connMutex);
         auto it = _userConnMap.find(toid);
         if(it != _userConnMap.end()){
@@ -221,6 +279,7 @@ void ChatService::oneChat(const TcpConnectionPtr &conn,json &js,Timestamp time){
             return;
         }
     }
+    //在线但是本机器没有conn，说明在另一台机器上，向对方的管道发布消息
     User user = _userModel.query(toid);
     if(user.getState() == "online"){
         _redis.publish(toid,js.dump());

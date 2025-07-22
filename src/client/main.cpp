@@ -13,6 +13,8 @@ using json = nlohmann::json;
 #include <sys/types.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <semaphore.h>
+#include <atomic>
 
 #include "group.hpp"
 #include "user.hpp"
@@ -28,6 +30,12 @@ vector<Group> g_currentUserGroupList;
 void showCurrentUserData();
 //控制主菜单页面程序
 bool isMainMenuRunning = false;
+
+//用于读，写线程之间的通信
+sem_t rwsem;
+
+//记录登录状态
+atomic_bool g_isLoginSuccess(false);
 
 //recv thread
 void readTaskHandler(int clientfd);
@@ -67,6 +75,12 @@ int main(int argc,char **argv){
         close(clientfd);
         exit(-1);
     }
+    //初始化信号量
+    sem_init(&rwsem,0,0);
+
+    //连接服务器成功，启动接收子线程
+    std::thread readTask(readTaskHandler,clientfd);
+    readTask.detach();
 
     for(;;){
         cout << "=======================" << endl;
@@ -94,94 +108,22 @@ int main(int argc,char **argv){
             js["password"] = pwd;
             string request = js.dump();
 
+            g_isLoginSuccess = false;
+
             int len = send(clientfd,request.c_str(),strlen(request.c_str()) + 1,0);
             if(len == -1){
                 cerr << "send login error:" << request << endl;
             }
-            else{
-                char buffer[1024] = {0};
-                len = recv(clientfd,buffer,1024,0);
-                if(-1 == len){
-                    cerr << "recv login response error!" << endl;
-                }
-                else{
-                    json responsejs = json::parse(buffer);
-                    if(0 != responsejs["errno"].get<int>()){
-                        cerr << responsejs["errmsg"] << endl;
-                    }
-                    else{//success login
-                        g_currentUser.setId(responsejs["id"].get<int>());
-                        g_currentUser.setName(responsejs["name"]);
-                        //record friends
-                        if(responsejs.contains("friends")){
-                            //初始化
-                            g_currentUserFriendList.clear();
-                            vector<string> vec = responsejs["friends"];
-                            for(string &str : vec){
-                                json js = json::parse(str);
-                                User user;
-                                user.setId(js["id"].get<int>());
-                                user.setName(js["name"]);
-                                user.setState(js["state"]);
-                                g_currentUserFriendList.push_back(user);
-                            }
-                        }    
-                        //record group
-                        if(responsejs.contains("groups")){
-                            //初始化
-                            g_currentUserGroupList.clear();
-                            vector<string> vec1 = responsejs["groups"];
-                            for(string &groupstr : vec1){
-                                json grpjs = json::parse(groupstr);
-                                Group group;
-                                group.setId(grpjs["id"].get<int>());
-                                group.setName(grpjs["groupname"]);
-                                group.setDesc(grpjs["groupdesc"]);
 
-                                vector<string> vec2 = grpjs["users"];
-                                for(string &userstr : vec2){
-                                    GroupUser user;
-                                    json js = json::parse(userstr);
-                                    user.setId(js["id"].get<int>());
-                                    user.setName(js["name"]);
-                                    user.setState(js["state"]);
-                                    user.setRole(js["role"]);
-                                    group.getUsers().push_back(user);
-                                }
-                                g_currentUserGroupList.push_back(group);
-                            }
-                        }
-                        showCurrentUserData();
-                        //显示离线消息
-                        if(responsejs.contains("offlinemsg")){
-                            vector<string> vec = responsejs["offlinemsg"];
-                            for(string &str : vec){
-                                json js = json::parse(str);
-                                if(ONE_CHAT_MSG == js["msgid"].get<int>()){
-                                    cout << js["time"].get<string>() << " [" << js["jd"] << "]" << js["name"].get<string>() << 
-                                        " said: " << js["msg"].get<string>() <<endl;
-                                }
-                                else{
-                                    cout << "群消息[" << js["groupid"] << "]:" << js["time"].get<string>() << " [" << js["jd"] << "]" 
-                                        << js["name"].get<string>() << " said: " << js["msg"].get<string>() <<endl;
-                                }
-                            }
-                        }
-                        //login success ,use thread recv msg，只启动一次
-                        static int readthreadnumber = 0;
-                        if(readthreadnumber == 0){
-                            std::thread readTask(readTaskHandler,clientfd);
-                            readTask.detach();
-                            readthreadnumber++;
-                        }
-                            isMainMenuRunning = true;
-                            mainManu(clientfd);
+            sem_wait(&rwsem);//等待信号量，由子线程处理完登录响应消息后通知
 
-                    }
-                }
+            if(g_isLoginSuccess){
+                //进入聊天菜单主界面
+                isMainMenuRunning = true;
+                mainManu(clientfd);
             }
-            break;
         }
+        break;
         case 2:{//registor
             char name[50] = {0};
             char pwd[50] = {0};
@@ -200,26 +142,12 @@ int main(int argc,char **argv){
             if(len == -1){
                 cerr << "send reg msg error!";
             }
-            else {
-                char buffer[1024] = {0};
-                len = recv(clientfd,buffer,1024,0);
-                if(-1 == len){
-                    cerr << "recv reg response error" << endl;
-                }
-                else{
-                    json responsejs = json::parse(buffer);
-                    if(0 != responsejs["errno"].get<int>()){
-                        cerr << name << "is already exist,registor error!"<<endl;
-                    }
-                    else {
-                        cout << name << "registor success ,userid is:" << responsejs["id"] << ",do not forget it!" << endl;
-                    }
-                }
-            }
+            sem_wait(&rwsem);//等待信号量，由子线程处理完注册响应消息后通知
         }
         break;
         case 3://quit
             close(clientfd);
+            sem_destroy(&rwsem);
             exit(0);
         
         default:
@@ -249,10 +177,87 @@ void showCurrentUserData(){
     }
     cout << "===========================================================================" << endl;
 }
+//处理登录响应的逻辑
+void doLoginResponse(json &responsejs){
+    if(0 != responsejs["errno"].get<int>()){
+        cerr << responsejs["errmsg"] << endl;
+        g_isLoginSuccess = false;
+    }
+    else{//success login
+        g_currentUser.setId(responsejs["id"].get<int>());
+        g_currentUser.setName(responsejs["name"]);
+        //record friends
+        if(responsejs.contains("friends")){
+            //初始化
+            g_currentUserFriendList.clear();
+            vector<string> vec = responsejs["friends"];
+            for(string &str : vec){
+                json js = json::parse(str);
+                User user;
+                user.setId(js["id"].get<int>());
+                user.setName(js["name"]);
+                user.setState(js["state"]);
+                g_currentUserFriendList.push_back(user);
+            }
+        }    
+        //record group
+        if(responsejs.contains("groups")){
+            //初始化
+            g_currentUserGroupList.clear();
+            vector<string> vec1 = responsejs["groups"];
+            for(string &groupstr : vec1){
+                json grpjs = json::parse(groupstr);
+                Group group;
+                group.setId(grpjs["id"].get<int>());
+                group.setName(grpjs["groupname"]);
+                group.setDesc(grpjs["groupdesc"]);
+
+                vector<string> vec2 = grpjs["users"];
+                for(string &userstr : vec2){
+                    GroupUser user;
+                    json js = json::parse(userstr);
+                    user.setId(js["id"].get<int>());
+                    user.setName(js["name"]);
+                    user.setState(js["state"]);
+                    user.setRole(js["role"]);
+                    group.getUsers().push_back(user);
+                }
+                g_currentUserGroupList.push_back(group);
+            }
+        }
+        showCurrentUserData();
+        //显示离线消息
+        if(responsejs.contains("offlinemsg")){
+            vector<string> vec = responsejs["offlinemsg"];
+            for(string &str : vec){
+                json js = json::parse(str);
+                if(ONE_CHAT_MSG == js["msgid"].get<int>()){
+                    cout << js["time"].get<string>() << " [" << js["id"] << "]" << js["name"].get<string>() << 
+                        " said: " << js["msg"].get<string>() <<endl;
+                }
+                else{
+                    cout << "群消息[" << js["groupid"] << "]:" << js["time"].get<string>() << " [" << js["id"] << "]" 
+                        << js["name"].get<string>() << " said: " << js["msg"].get<string>() <<endl;
+                }
+            }
+        }
+        g_isLoginSuccess = true;
+    }
+}
+
+//处理注册响应的逻辑
+void doRegResponse(json &responsejs){
+    if(0 != responsejs["errno"].get<int>()){
+        cerr << "name is already exist,registor error!"<<endl;
+    }
+    else {
+        cout << "name registor success ,userid is:" << responsejs["id"] << ",do not forget it!" << endl;
+    }
+}
 
 //recv thread
 void readTaskHandler(int clientfd){
-    while(isMainMenuRunning){
+    while(true){
         char buffer[1024] = {0};
         int len = recv(clientfd,buffer,1024,0);//登出时阻塞在此处
         if(-1 == len || 0 == len){
@@ -263,13 +268,23 @@ void readTaskHandler(int clientfd){
         json js = json::parse(buffer);
         int msgtype = js["msgid"].get<int>();
         if(ONE_CHAT_MSG == msgtype){
-            cout << js["time"].get<string>() << " [" << js["jd"] << "]" << js["name"].get<string>() << 
+            cout << js["time"].get<string>() << " [" << js["id"] << "]" << js["name"].get<string>() << 
                 " said: " << js["msg"].get<string>() <<endl;
             continue;
         }
         else if(GROUP_CHAT_MSG == msgtype){
-            cout << "群消息[" << js["groupid"] << "]:" << js["time"].get<string>() << " [" << js["jd"] << "]" 
+            cout << "群消息[" << js["groupid"] << "]:" << js["time"].get<string>() << " [" << js["id"] << "]" 
                 << js["name"].get<string>() << " said: " << js["msg"].get<string>() <<endl;
+            continue;
+        }
+        if(LOGIN_MSG_ACK == msgtype){
+            doLoginResponse(js);//处理登录响应的业务逻辑
+            sem_post(&rwsem);//通知主线程，登陆结果处理完成
+            continue;
+        }
+        if(REG_MSG_ACK == msgtype){
+            doRegResponse(js);//处理注册响应的业务逻辑
+            sem_post(&rwsem);
             continue;
         }
     }
